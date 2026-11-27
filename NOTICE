@@ -1,0 +1,9 @@
+nvfp4-lora-two-card
+Copyright 2026 Scott Gardner
+
+This project is a launcher for, and depends on, nvfp4-lora-spark by NvMayMay
+(https://github.com/NvMayMay/nvfp4-lora-spark), licensed under the Apache License 2.0.
+No code from that project is copied here; it is loaded and wrapped at run time.
+
+The expert container in split_launcher.py reproduces the forward pass of
+NemotronHExperts from Hugging Face transformers (Apache License 2.0).

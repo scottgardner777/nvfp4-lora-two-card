@@ -1,0 +1,19 @@
+{
+ "_note": "Our adaptation, not the tool authors': family for nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4, text-only LoRA. Based on the registered NemotronH_Nano_Omni_Reasoning_V3 entry; differences: the LLM materialises as language_model.model.* (disk: language_model.backbone.*), the projector is vision_projector.* in memory, and the MTP head is skipped.",
+ "auto_class": "causal_lm",
+ "attn_implementation": "eager",
+ "mm_needs_image_flags": true,
+ "mm_drop_keys": ["num_patches"],
+ "needs_dist_init": true,
+ "skip_input_require_grads": true,
+ "mm_embed_grad_hook": true,
+ "mm_lm_output_add_past_kv": true,
+ "mm_text_only_bypass": true,
+ "expert_prefix": null,
+ "moe_experts_class": null,
+ "peft_scope": "^language_model\\.",
+ "freeze": ["vision_model", "vision_projector"],
+ "skip_st_prefixes": ["vision_model.", "mlp1.", "vision_projector.", "language_model.mtp."],
+ "st_to_model": [["language_model.backbone.", "language_model.model."], ["language_model.", "language_model."]],
+ "meta_allowed_prefixes": ["vision_model.", "vision_projector."]
+}
