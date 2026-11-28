@@ -16,6 +16,9 @@ The upstream trainer runs on ONE device. This launcher leaves its loader and tra
    frozen weights exactly. As shipped, the trainer rounds the scale to bf16 first and the base moves slightly.
 8. GRAD_CKPT=0: leave gradient checkpointing off (about 1.4 times faster, about 12 GiB more per card at 640 tokens).
 9. BULK_STAGING=cpu|cuda1: where the expert stacks are built while the loader's pooled weights are released.
+10. SERVE=1: do not train; load the model (and an adapter, SERVE_ADAPTER=dir) exactly as training does and answer an
+    OpenAI-style /v1/chat/completions endpoint (serve_hook.py), so an existing evaluation harness can sit the trained model.
+11. SHARED_EXPERT_LORA=1 (untested): let --target-modules name shared_up_proj,shared_down_proj without selecting routed experts.
 
     NVFP4_TRAINER=/path/to/nvfp4-lora-spark/scripts/train_nvfp4_lora.py SPLIT_AT=44 PARITY_TOKENS=1024 python split_launcher.py <the trainer's own arguments>
 
@@ -233,6 +236,33 @@ ns = {"__name__": "nvfp4_trainer", "__file__": TRAINER}
 sys.argv = [TRAINER] + sys.argv[1:]
 sys.path.insert(0, os.path.dirname(TRAINER))
 sys.path.insert(0, os.path.dirname(os.path.dirname(TRAINER)))
+# SHARED_EXPERT_LORA=1 (UNTESTED until a card is free): let the adapter take the 80 shared-expert projections without the 40,960
+# routed ones. The trainer picks targets by the LAST name component, and both kinds are called up_proj / down_proj. Its loader is
+# re-compiled here with one change: a module under ".shared_experts." reports its leaf as shared_up_proj / shared_down_proj, so
+# --target-modules can name those two and nothing else changes. Refuses to run if the loader source is not the one this was
+# written against (three known places).
+if os.environ.get("SHARED_EXPERT_LORA", "0") == "1":
+    import nvfp4_lora.loader as _LD  # noqa: E402
+    _src = open(_LD.__file__, encoding="utf-8").read()
+    _n1 = _src.count('p.rsplit(".", 1)[-1] == suffix')
+    _n2 = _src.count('suffix = name.split(".")[-1]')
+    if (_n1, _n2) != (1, 2):
+        raise RuntimeError(f"SHARED_EXPERT_LORA: loader source differs from the version this patch knows ({_n1}, {_n2}); not applied")
+    _src = _src.replace('p.rsplit(".", 1)[-1] == suffix', "_leaf_name(p) == suffix").replace(
+        'suffix = name.split(".")[-1]', "suffix = _leaf_name(name)")
+    _helper = chr(10).join([
+        "def _leaf_name(path):",
+        "    parts = path.split('.')",
+        "    if len(parts) > 1 and parts[-2] == 'shared_experts':",
+        "        return 'shared_' + parts[-1]",
+        "    return parts[-1]",
+        "",
+    ])
+    _LD.__dict__["_leaf_name"] = None
+    exec(compile(_helper, "<leaf_name>", "exec"), _LD.__dict__)
+    exec(compile(_src, _LD.__file__, "exec"), _LD.__dict__)
+    print("split_launcher: SHARED_EXPERT_LORA=1: loader re-compiled; name shared_up_proj,shared_down_proj in --target-modules", flush=True)
+
 exec(compile(open(TRAINER, encoding="utf-8").read(), TRAINER, "exec"), ns)
 _orig_load = ns["load_model"]
 
@@ -328,6 +358,12 @@ def _load_and_split(*a, **k):
         print(f"split_launcher: BULK_EXPERTS=1: {done} expert layers stacked, {skipped} left on the loop, chunk {_BULK_CHUNK}, "
               f"{time.perf_counter() - t0:.1f} s; card0 {_gib(0)} GiB card1 {_gib(1)} GiB", flush=True)
     n_par = int(os.environ.get("PARITY_TOKENS", "0"))
+    if os.environ.get("SERVE", "0") == "1":
+        # G3: answer the exam's endpoint with this exact model (serve_hook.py) and never hand it to the trainer loop.
+        model = split_across_cards(model)
+        from serve_hook import serve_forever
+        mdir = sys.argv[sys.argv.index("--model-dir") + 1]
+        serve_forever(model, mdir, ns.get("_load_adapter_weights"))
     if n_par <= 0:
         return split_across_cards(model)
     g = torch.Generator(device="cpu").manual_seed(1234)

@@ -2,7 +2,7 @@
 
 LoRA training on a 4-bit (NVFP4) **Nemotron 3.5 Super VL 120B-A12B** on **two 96 GB workstation cards**, with built-in checks that the model being trained computes exactly what the unmodified model computes.
 
-**Status: second pass, still early.** The plumbing is proven and measured. A first real training run is in progress. No exam result is in here yet, and nothing here claims that training this model beats the stock one.
+**Status: third pass.** The plumbing is proven and measured, a first real training run has finished on two seeds, and the trained adapters can be served for evaluation. The evaluation itself is in progress. No exam result is in here yet, and nothing here claims that training this model beats the stock one.
 
 ## Why this exists
 
@@ -52,6 +52,36 @@ Real training rows, a few hundred tokens each, batch 1.
 Batching did not help: batch 4 gave 1.3 times the padded tokens per second of batch 1 and fewer examples per second, because rows are padded to the longest in the batch.
 
 A profile before the bulk path: 72 % of step time in the per-expert loop, 37 % in gradient-checkpoint recomputation (overlapping), 23 % in 4-bit unpacking. The model has 40,960 separate packed expert matrices, each unpacked by its own kernel launch, three times a step.
+
+### A first real run
+
+Supervised fine-tuning, 3,428 rows of up to 896 tokens, two epochs (857 updates), rank 64 on 192 modules, one whole model copy per card, two seeds at once.
+
+| Seed | Card | Wall time | Best held-out loss |
+|---|---|---|---|
+| 43 | 600 W | 7 h 25 min | 0.0063 |
+| 42 | capped at 450 W for temperature | 8 h 02 min | 0.0055 |
+
+No error, no out-of-memory, no restart. Held-out loss is on rows from the training distribution and is not an exam score. Training loss fell about five-fold at the start of the second epoch while held-out loss barely moved: the second epoch mostly memorised.
+
+## Serving a trained adapter
+
+`SERVE=1` makes the launcher load the model exactly as training does, apply the adapter with the trainer own loader, and answer an OpenAI-style endpoint (`serve_hook.py`). Nothing is merged or re-quantised.
+
+```bash
+SERVE=1 SERVE_ADAPTER=/path/to/run/best SERVE_PORT=8006 SPLIT_AT=0 BULK_EXPERTS=1 FP8_FP32=1 BULK_STAGING=cpu NVFP4_TRAINER=nvfp4-lora-spark/scripts/train_nvfp4_lora.py python split_launcher.py --model-dir /path/to/checkpoint --family-config configs/nemotron_super_vl_120b.json   --train-target text --target-modules in_proj,out_proj,q_proj,k_proj,v_proj,o_proj,fc1_latent_proj,fc2_latent_proj   --lora-r 64 --lora-alpha 128 --output-dir out --dry-run
+python smoke_client.py --url http://127.0.0.1:8006 --rows val.jsonl --n 20
+```
+
+The target modules and rank must match the adapter. Measured: about 2.7 s per request on prompts of a few hundred tokens, about 4.5 s on an evaluation set with longer dossiers. On 20 held-out rows a trained adapter loaded with 192 of 192 matrices non-zero and answered differently from the stock model on 13.
+
+Three things that bit us while evaluating:
+
+- **The think block.** The trainer renders training rows with an EMPTY think block (`<think></think>`), so the server ends the prompt the same way. A llama.cpp server with the same model leaves the think block OPEN, and the stock model then reasons before answering. On our evaluation the stock model refused correctly 0.906 of the time with the block open and 0.576 with it closed. Compare a trained adapter only with a stock run through the same route, and consider training with the block open.
+- **Memory creep.** The serving process grew from 78 to 88 GiB over about a thousand requests because the allocator keeps freed blocks. The server now empties the cache after every request and retries once on out-of-memory.
+- **One long prompt.** The model uses eager attention, which builds a (heads x L x L) matrix. A single prompt of about 14,000 tokens asked for 7.5 to 15 GiB on a card already holding 78 GiB and ended two evaluation runs at the same row. Prompts over `SERVE_CHUNK_OVER` tokens are now read in pieces through the model cache. That path is under test as this is written.
+
+A partial evaluation can look complete: our harness scored a run that had stopped at row 183 of 859 and wrote a normal-looking result line. Check the row count and the server log before reading any score.
 
 ## Five silent faults
 
@@ -103,6 +133,8 @@ Everything after `split_launcher.py` is the upstream trainer's own arguments. Dr
 | `BULK_SELFTEST` | 1 | Compare loop and bulk on one layer with the same random tokens before stacking |
 | `FP8_FP32` | 0 | 1 = rebuild LoRA-wrapped FP8 base weights in fp32 |
 | `GRAD_CKPT` | 1 | 0 = leave gradient checkpointing off |
+| `SERVE` | 0 | 1 = serve instead of train (see above) |
+| `SHARED_EXPERT_LORA` | 0 | 1 = allow `shared_up_proj,shared_down_proj` as targets without selecting routed experts. Untested |
 | `FAST_KERNELS` | 0 | Hub Mamba kernels. Untested: installing the `kernels` package broke `transformers` 5.8.1 at import in our environment. Use a cloned environment |
 
 Tested with torch 2.14.1 (CUDA 13.0), transformers 5.8.1, peft 0.19.1.
@@ -113,6 +145,8 @@ Tested with torch 2.14.1 (CUDA 13.0), transformers 5.8.1, peft 0.19.1.
 |---|---|
 | `split_launcher.py` | The split, the expert shim, the Triton device pin, the parity check, batch fingerprints, per-card peak memory, and the switches above |
 | `bulk_experts.py` | Stacked NVFP4 experts with a deterministic bulk forward and backward, and the one-layer self-test |
+| `serve_hook.py` | OpenAI-style endpoint over the trained model: adapter load guards, greedy decoding, cache hygiene, chunked reading of long prompts |
+| `smoke_client.py` | Sends held-out rows to the endpoint, times them and compares with the reference answers |
 | `plumbing_check.py` | Copy integrity, gradient flow and hop timing between two cards, no model needed |
 | `configs/nemotron_super_vl_120b.json` | Family config for the trainer: how this checkpoint's keys map to the transformers model, text-only |
 
@@ -121,7 +155,7 @@ Tested with torch 2.14.1 (CUDA 13.0), transformers 5.8.1, peft 0.19.1.
 - One model, one checkpoint, one pair of cards. Other NVFP4 families will need their own shim or none.
 - The adapter reaches 192 of the 272 modules NVIDIA's recipe adapts. The trainer matches targets by the last name component, so naming the shared experts would also select all 40,960 routed experts.
 - About 110 to 150 tokens per second. A well-optimised stack should manage several times that; the remaining cost is per-token work, not fixed overhead.
-- Serving a trained adapter for evaluation is written but not yet tested, and is not in this repository.
+- Serving works on one card for ordinary prompts. The chunked path for very long prompts is new and under test.
 - No claim that an adapter trained this way improves on the stock model. That result will be reported whichever way it comes out.
 
 ## Licence and credit
