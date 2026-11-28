@@ -79,7 +79,7 @@ Three things that bit us while evaluating:
 
 - **The think block.** The trainer renders training rows with an EMPTY think block (`<think></think>`), so the server ends the prompt the same way. A llama.cpp server with the same model leaves the think block OPEN, and the stock model then reasons before answering. On our evaluation the stock model refused correctly 0.906 of the time with the block open and 0.576 with it closed. Compare a trained adapter only with a stock run through the same route, and consider training with the block open.
 - **Memory creep.** The serving process grew from 78 to 88 GiB over about a thousand requests because the allocator keeps freed blocks. The server now empties the cache after every request and retries once on out-of-memory.
-- **One long prompt.** The model uses eager attention, which builds a (heads x L x L) matrix. A single prompt of about 14,000 tokens asked for 7.5 to 15 GiB on a card already holding 78 GiB and ended two evaluation runs at the same row. Prompts over `SERVE_CHUNK_OVER` tokens are now read in pieces through the model cache. That path is under test as this is written.
+- **One long prompt.** The model uses eager attention, which builds a (heads x L x L) matrix. A single prompt of about 14,000 tokens asked for 7.5 to 15 GiB on a card already holding 78 GiB and ended two evaluation runs at the same row. We tried reading long prompts in pieces through the model cache (`SERVE_CHUNK_OVER`). **It is wrong and is off by default:** on 20 held-out rows forced through that path, 9 answers changed and one was garbage, so continuing the cache with more than one token at a time is not equivalent in this model. Serve long prompts with the model split across both cards (`SPLIT_AT=44`), which has the room.
 
 A partial evaluation can look complete: our harness scored a run that had stopped at row 183 of 859 and wrote a normal-looking result line. Check the row count and the server log before reading any score.
 
@@ -155,7 +155,7 @@ Tested with torch 2.14.1 (CUDA 13.0), transformers 5.8.1, peft 0.19.1.
 - One model, one checkpoint, one pair of cards. Other NVFP4 families will need their own shim or none.
 - The adapter reaches 192 of the 272 modules NVIDIA's recipe adapts. The trainer matches targets by the last name component, so naming the shared experts would also select all 40,960 routed experts.
 - About 110 to 150 tokens per second. A well-optimised stack should manage several times that; the remaining cost is per-token work, not fixed overhead.
-- Serving works on one card for ordinary prompts. The chunked path for very long prompts is new and under test.
+- Serving works on one card for ordinary prompts. Very long prompts (about 14,000 tokens) need the split across both cards. The chunked-prefill path fails its own check and is disabled.
 - No claim that an adapter trained this way improves on the stock model. That result will be reported whichever way it comes out.
 
 ## Licence and credit

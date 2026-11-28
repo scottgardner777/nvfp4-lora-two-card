@@ -6,7 +6,8 @@ with the trainer's own function and answers requests with greedy decoding. Nothi
 model is exactly the trained one.
 
 Env:  SERVE_PORT=8006  SERVE_ADAPTER=/path/to/adapter_dir | none  SERVE_HOSTS=127.0.0.1  SERVE_KEY_FILE=/path/to/bearer_key (optional)
-      SERVE_CHUNK_OVER=4096  SERVE_CHUNK=1024   prompts longer than CHUNK_OVER tokens are read in pieces through the cache
+      SERVE_CHUNK_OVER (off by default)  SERVE_CHUNK=1024   EXPERIMENTAL AND WRONG: reading a long prompt in pieces through the cache
+      changed 9 of 20 answers in our check. Left in only so the failure can be reproduced. Use SPLIT_AT=44 for long prompts.
 Endpoints:  GET /health -> {"status": "ok"}    POST /v1/chat/completions {messages, max_tokens}  (temperature ignored: greedy)
 One request at a time (a lock). Guards: refuses to serve "with an adapter" if every lora_B is zero, and refuses to serve "stock"
 if any lora_B is non-zero.
@@ -47,7 +48,7 @@ class Engine:
         # is a single 7.5 to 15 GiB allocation on a card already holding 78 GiB, and one row of that size ended two evaluation runs
         #. Prompts over SERVE_CHUNK_OVER tokens are therefore read in pieces of SERVE_CHUNK tokens
         # through the model's own cache, then decoded greedily one token at a time. Shorter prompts take the path they always took.
-        self.chunk_over = int(os.environ.get("SERVE_CHUNK_OVER", "4096"))
+        self.chunk_over = int(os.environ.get("SERVE_CHUNK_OVER", "1000000000"))
         self.chunk = int(os.environ.get("SERVE_CHUNK", "1024"))
         self.n_chunked = 0
         self.n = 0
