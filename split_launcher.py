@@ -11,6 +11,11 @@ The upstream trainer runs on ONE device. This launcher leaves its loader and tra
    Without the pin, layers on cuda:1 are unpacked by a kernel launched on cuda:0: no error, wrong numbers that change run to run.
 4. A parity check (PARITY_TOKENS=N). One fixed batch, loss before the split and after it, in the same process. They must be equal.
 5. A fingerprint of every batch sent to the model, so two runs can be shown to have used the same input.
+6. BULK_EXPERTS=1: the routed experts of each layer stacked and applied in bulk (bulk_experts.py). About 4.4 times faster per step.
+7. FP8_FP32=1: LoRA-wrapped FP8 layers rebuild their frozen base weight in fp32 and round once, which reproduces the loader's own
+   frozen weights exactly. As shipped, the trainer rounds the scale to bf16 first and the base moves slightly.
+8. GRAD_CKPT=0: leave gradient checkpointing off (about 1.4 times faster, about 12 GiB more per card at 640 tokens).
+9. BULK_STAGING=cpu|cuda1: where the expert stacks are built while the loader's pooled weights are released.
 
     NVFP4_TRAINER=/path/to/nvfp4-lora-spark/scripts/train_nvfp4_lora.py SPLIT_AT=44 PARITY_TOKENS=1024 python split_launcher.py <the trainer's own arguments>
 
@@ -49,6 +54,8 @@ class PerExpertNemotronHExperts(nn.ModuleList):
         object.__setattr__(self, "_act", ACT2FN[config.mlp_hidden_act])
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
+        if getattr(self, "_bulk", False):
+            return _bulk_forward(self, hidden_states, top_k_index, top_k_weights)
         final_hidden_states = torch.zeros_like(hidden_states, dtype=top_k_weights.dtype)
         with torch.no_grad():
             expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts)
@@ -79,6 +86,49 @@ def _moe_init(self, config, *a, **k):
 
 M.NemotronHMoE.__init__ = _moe_init
 print("split_launcher: NemotronHMoE.experts -> per-expert container", flush=True)
+
+# Fast Mamba kernels, behind a switch so every claim about them has a control arm (FAST_KERNELS=0 is the path all results before
+# used). transformers pins version 1 of the hub kernel, which has no build for torch 2.14 / CUDA 13.0; version 5 does.
+FAST_KERNELS = os.environ.get("FAST_KERNELS", "0") == "1"
+if FAST_KERNELS:
+    import transformers.integrations.hub_kernels as _HK
+    _HK._HUB_KERNEL_MAPPING["mamba-ssm"] = {"repo_id": "kernels-community/mamba-ssm", "version": 5}
+else:
+    M.lazy_load_kernel = lambda *a, **k: None
+print(f"split_launcher: FAST_KERNELS={int(FAST_KERNELS)}", flush=True)
+
+
+def _first_tensor_device(args, kwargs):
+    for x in list(args) + list(kwargs.values()):
+        if torch.is_tensor(x) and x.is_cuda:
+            return x.device
+    return None
+
+
+def _pin(fn):
+    if fn is None or getattr(fn, "_pinned", False):
+        return fn
+
+    def wrapped(*a, **k):
+        dev = _first_tensor_device(a, k)
+        if dev is None:
+            return fn(*a, **k)
+        with torch.cuda.device(dev):
+            return fn(*a, **k)
+    wrapped._pinned = True
+    return wrapped
+
+
+def pin_mamba_kernels():
+    """The Mamba fast path is Triton too: same current-device trap as the unpacking kernels. Pin each to its tensors' card."""
+    names = ("selective_state_update", "mamba_chunk_scan_combined", "mamba_split_conv1d_scan_combined", "causal_conv1d_fn",
+             "causal_conv1d_update")
+    done = []
+    for name in names:
+        fn = getattr(M, name, None)
+        if fn is not None:
+            setattr(M, name, _pin(fn)); done.append(name)
+    print(f"split_launcher: fast path available={getattr(M, 'is_fast_path_available', None)}; pinned {done}", flush=True)
 
 
 def _to(obj, dev):
@@ -139,7 +189,7 @@ def split_across_cards(model):
                 if torch.is_tensor(val) and val.device.type == "cuda" and val.device != DEV1 and aname != "w_bf16_workspace":
                     setattr(mod, aname, val.to(DEV1)); stray += 1
     # EVERY moved layer gets the mover, not only the first: the parent loop hands each layer the attention mask (and any other
-    # side inputs) from cuda:0 on every call. Without this an attention layer on cuda:1 meets a mask on cuda:0.
+    # side inputs) from cuda:0 on every call. an attention layer on cuda:1 met a mask on cuda:0.
     for i in range(k, n):
         layers[i].register_forward_pre_hook(_mover(DEV1), with_kwargs=True)
     head_hooks = []
@@ -186,10 +236,47 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(TRAINER)))
 exec(compile(open(TRAINER, encoding="utf-8").read(), TRAINER, "exec"), ns)
 _orig_load = ns["load_model"]
 
+# Bulk routed experts (bulk_experts.py), behind a switch: BULK_EXPERTS=0 is the per-expert loop every result up to used.
+import time  # noqa: E402
+
+BULK_EXPERTS = os.environ.get("BULK_EXPERTS", "0") == "1"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bulk_experts import BULK_CHUNK as _BULK_CHUNK, bulk_forward as _bulk_forward, bulkify as _bulkify  # noqa: E402
+print(f"split_launcher: BULK_EXPERTS={int(BULK_EXPERTS)}", flush=True)
+
+# FP8_FP32=1: LoRA-wrapped FP8 layers rebuild their base weight in fp32 and round once to bf16. The trainer rounds the scale to bf16
+# first (about 3 significant figures) and multiplies in bf16, which moved the parity loss by 0.18 % when the Mamba projections were
+# wrapped. FP8_FP32=0 is the trainer as shipped (the control arm).
+FP8_FP32 = os.environ.get("FP8_FP32", "0") == "1"
+if FP8_FP32:
+    import nvfp4_lora.linear as _NL  # noqa: E402
+
+    def _fp8_w(weight_fp8, weight_scale, dtype):
+        return (weight_fp8.to(torch.float32) * weight_scale.to(torch.float32)).to(dtype)
+
+    def _fp8_fwd(ctx, x, weight_fp8, weight_scale):
+        ctx.save_for_backward(weight_fp8, weight_scale)
+        return torch.nn.functional.linear(x, _fp8_w(weight_fp8, weight_scale, x.dtype), bias=None)
+
+    def _fp8_bwd(ctx, grad_output):
+        weight_fp8, weight_scale = ctx.saved_tensors
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            grad_x = grad_output @ _fp8_w(weight_fp8, weight_scale, grad_output.dtype)
+        return grad_x, None, None
+
+    _NL._FP8DequantLinear.forward = staticmethod(_fp8_fwd)
+    _NL._FP8DequantLinear.backward = staticmethod(_fp8_bwd)
+print(f"split_launcher: FP8_FP32={int(FP8_FP32)}", flush=True)
+
+# GRAD_CKPT=0: the trainer switches gradient checkpointing on unconditionally (every layer's forward is redone in backward to save
+# memory). With this switch its enable call becomes a no-op. Default 1 = the trainer as shipped.
+GRAD_CKPT = os.environ.get("GRAD_CKPT", "1") == "1"
+print(f"split_launcher: GRAD_CKPT={int(GRAD_CKPT)}", flush=True)
+
 # The tool's unpacking kernels are Triton kernels, and a Triton kernel launches on the CURRENT CUDA device, not on the device its
 # tensors live on. With the model on one card the two are the same. After the split, the layers on cuda:1 had their 4-bit weights
-# unpacked by a kernel launched on cuda:0: no error, wrong and run-to-run different numbers (same batch: one-card
-# loss 13.98, split loss 11.78). Each kernel call is therefore made with the tensors' own card selected.
+# unpacked by a kernel launched on cuda:0: no error, wrong and run-to-run different numbers. Each kernel call is therefore made with the tensors' own card selected.
 import nvfp4_lora.triton_dequant as _TD  # noqa: E402
 
 
@@ -208,7 +295,7 @@ print("split_launcher: Triton unpacking kernels pinned to the card their tensors
 def _parity_loss(model, ids):
     """Loss of one fixed batch, no gradients, dropout off. Called before and after the split in the SAME process, so the two numbers
     differ only if moving the layers changed the maths."""
-    # TRAIN mode on purpose: in eval mode every 4-bit layer unpacks its weights to bf16 and KEEPS them
+    # TRAIN mode on purpose (found): in eval mode every 4-bit layer unpacks its weights to bf16 and KEEPS them
     # (linear.py _eval_weight), which fills a card whatever the input length. Train mode unpacks into the shared scratch buffer, as
     # the real training step does. Dropout layers are switched off by hand so the two passes are deterministic.
     was_training = model.training
@@ -228,6 +315,18 @@ def _parity_loss(model, ids):
 
 def _load_and_split(*a, **k):
     model = _orig_load(*a, **k)
+    pin_mamba_kernels()
+    if not GRAD_CKPT:
+        for holder in (model, getattr(model, "language_model", None)):
+            if holder is not None and hasattr(holder, "gradient_checkpointing_enable"):
+                holder.gradient_checkpointing_enable = lambda *a2, **k2: None
+        print("split_launcher: gradient checkpointing left OFF", flush=True)
+    if BULK_EXPERTS:
+        t0 = time.perf_counter()
+        stage = torch.device("cpu") if os.environ.get("BULK_STAGING", "cuda1") == "cpu" else DEV1
+        done, skipped = _bulkify(model, PerExpertNemotronHExperts, staging=stage)
+        print(f"split_launcher: BULK_EXPERTS=1: {done} expert layers stacked, {skipped} left on the loop, chunk {_BULK_CHUNK}, "
+              f"{time.perf_counter() - t0:.1f} s; card0 {_gib(0)} GiB card1 {_gib(1)} GiB", flush=True)
     n_par = int(os.environ.get("PARITY_TOKENS", "0"))
     if n_par <= 0:
         return split_across_cards(model)
